@@ -52,7 +52,7 @@ const STOP_BPS = 300; // -3.00% of equity below its peak: unwind everything
 const BUY_PCT = 20;
 const HOLD = { action: 'hold' } as const;
 
-interface Pending { side: 'buy' | 'sell'; spend: bigint; qty: bigint; t: number; }
+interface Pending { side: 'buy' | 'sell'; tranche: 0 | 1 | 2; spend: bigint; qty: bigint; t: number; }
 interface AssetView {
   closes: bigint[]; pos: bigint; tranches: 0 | 1 | 2;
   pending: Pending | null; lastClose: bigint;
@@ -109,12 +109,14 @@ function decide(line: string): object {
   // Apply (or drop) the order decided on this asset's previous line. It
   // filled at this candle's open only when this is the very next step;
   // otherwise the asset had no candle at the next step and it was rejected.
+  // Tranche state only advances on an observed fill: a buy that never fills
+  // must not count as a tranche held.
   if (v.pending !== null) {
     const p = v.pending; v.pending = null;
     if (tt === p.t + STEP_MS) {
       if (p.side === 'buy') {
         const qty = ((p.spend * 9970n) / 10000n) * 1_000_000_000_000n / o;
-        if (qty > 0n) { balance -= p.spend; v.pos += qty; }
+        if (qty > 0n) { balance -= p.spend; v.pos += qty; v.tranches = p.tranche; }
       } else {
         const q = p.qty > v.pos ? v.pos : p.qty;
         if (q > 0n) { const proceeds = ((q * o) / 1_000_000_000_000n) * 9970n / 10000n; balance += proceeds; v.pos -= q; }
@@ -130,13 +132,13 @@ function decide(line: string): object {
   const now = k; const then = v.closes[n - 1 - LOOKBACK];
   // Portfolio stop: equity STOP_BPS below its peak -> unwind this asset.
   if (STOP_BPS > 0 && v.pos > 0n && E * BPS < peakE * (BPS - BigInt(STOP_BPS))) {
-    v.pending = { side: 'sell', spend: 0n, qty: v.pos, t: tt };
+    v.pending = { side: 'sell', tranche: 0, spend: 0n, qty: v.pos, t: tt };
     v.tranches = 0;
     return { action: 'sell', pct: 100 };
   }
   // Exit first: momentum broke down, sell the whole position.
   if (v.pos > 0n && fellOver(now, then, EXIT_BPS)) {
-    v.pending = { side: 'sell', spend: 0n, qty: v.pos, t: tt };
+    v.pending = { side: 'sell', tranche: 0, spend: 0n, qty: v.pos, t: tt };
     v.tranches = 0;
     return { action: 'sell', pct: 100 };
   }
@@ -145,7 +147,7 @@ function decide(line: string): object {
   if (!hasPendingBuy && v.tranches === 0 && v.pos === 0n && roseOver(now, then, IN1_BPS)) {
     const spend = (E * BigInt(BUY_PCT)) / 100n;
     if (spend > 0n && spend <= balance - pendingBuySpend()) {
-      v.pending = { side: 'buy', spend, qty: 0n, t: tt };
+      v.pending = { side: 'buy', tranche: 1, spend, qty: 0n, t: tt };
       return { action: 'buy', pct: BUY_PCT };
     }
     return HOLD;
@@ -153,14 +155,11 @@ function decide(line: string): object {
   if (!hasPendingBuy && v.tranches === 1 && v.pos > 0n && roseOver(now, then, IN2_BPS)) {
     const spend = (E * BigInt(BUY_PCT)) / 100n;
     if (spend > 0n && spend <= balance - pendingBuySpend()) {
-      v.pending = { side: 'buy', spend, qty: 0n, t: tt };
-      v.tranches = 2;
+      v.pending = { side: 'buy', tranche: 2, spend, qty: 0n, t: tt };
       return { action: 'buy', pct: BUY_PCT };
     }
     return HOLD;
   }
-  // A tranche-1 buy that has landed moves the asset to tranche 1.
-  if (v.tranches === 0 && v.pos > 0n) v.tranches = 1;
   return HOLD;
 }
 
